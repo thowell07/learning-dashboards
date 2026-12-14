@@ -1,6 +1,7 @@
 // The map: one machine as a paper maquette. Tower = the model, ring = the system, wall = control, foundry = how it was made.
 import { THREE, PAL, baseScene, makeCamera, makeControls, block, cyl, paper, glow, addEdges, halo, emberBead, Trail, tween, wait, ease, flyTo, motion, h, esc } from './kit.js';
 import { STOPS, LAYERS, stopByN } from './content.js';
+import { MODE } from './hypo-data.js';
 
 const D = Math.PI / 180;
 const P = (phi, r, y = 0) => new THREE.Vector3(r * Math.cos(phi * D), y, r * Math.sin(phi * D));
@@ -39,7 +40,7 @@ function tube(points, radius, mat, segs = 48) {
 function rnd(seed) { let s = seed; return () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; }; }
 
 export function createMap(ctx) {
-  const { scene, key } = baseScene({ fogNear: 38, fogFar: 95, shadow: 22, keyPos: [8, 20, 12] });
+  const { scene, key, hemi } = baseScene({ fogNear: 38, fogFar: 95, shadow: 22, keyPos: [8, 20, 12] });
   // On a tall screen the foundry sits behind the machine so the whole map fits.
   const sr = ctx.canvas.parentElement.getBoundingClientRect(), TALL = sr.width / Math.max(1, sr.height) < 0.95;
   key.target.position.set(TALL ? 0 : -3, 0, TALL ? -3 : 2); scene.add(key.target);
@@ -50,6 +51,7 @@ export function createMap(ctx) {
   const root = new THREE.Group(); scene.add(root);
   const stations = {}; // n -> { group, anchor, focus, box, side, off, d }
   let alive = true;
+  const dec = { on: false, k: 0, lit: new Set(), thread: null, seq: 0, live: false, tone: 'mark' }; // the Hypotheticals study state
   // Exploded view: each layer lifts or slides by its own delta, and the tower floors spread.
   const LD = { 1: V(0, 5.4, 0), 2: TALL ? V(0, 0, -2.4) : V(-2.4, 0, 0), 3: V(0, 2.5, 0), 4: V(0, 0, 0) };
   const FLOOR_GAP = 0.85;
@@ -61,9 +63,12 @@ export function createMap(ctx) {
     const box = new THREE.Box3().setFromObject(group).expandByScalar(0.25);
     const s = stopByN(n), d = LD[s.layer].clone();
     if (floor != null) { d.y += floor * FLOOR_GAP * TS; floors[floor].push(group); } else track(group, LD[s.layer]);
-    stations[n] = { n, group, anchor, focus, box, side, d, off: new THREE.Vector3() };
+    // Each station gets its own copies of the paper materials so the study state can light it alone.
+    const mats = [], cache = new Map();
+    group.traverse((o) => { if (o.isMesh && o.material && o.material.isMeshStandardMaterial) { let m = cache.get(o.material); if (!m) { m = o.material.clone(); m.emissive = new THREE.Color(0x000000); cache.set(o.material, m); mats.push(m); } o.material = m; } });
+    stations[n] = { n, group, anchor, focus, box, side, d, off: new THREE.Vector3(), mats, lit: 0 };
     if (!lamp) return;
-    if (s.flagship) { const b = emberBead(0.1, PAL.ember, 1.5); b.position.copy(anchor).y -= 0.3; root.add(b); stations[n].lamp = b; track(b, LD[s.layer]); }
+    if (s.flagship) { const b = emberBead(0.1, PAL.ember, 1.5); b.userData.stop = n; b.userData.lamp = true; b.position.copy(anchor).y -= 0.3; root.add(b); stations[n].lamp = b; track(b, LD[s.layer]); }
     else { const t = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.022, 8, 24), glow(0x8a8477)); t.rotation.x = Math.PI / 2; t.position.copy(anchor).y -= 0.3; root.add(t); track(t, LD[s.layer]); }
   }
 
@@ -235,7 +240,7 @@ export function createMap(ctx) {
     h('div', { class: 'row prompt' }, h('b', {}, 'Prompt'), h('span', {}, 'How much notice ends the supply contract?')),
     h('div', { class: 'row' }, h('b', {}, 'Answer'), ansEl),
     capEl,
-    h('div', { class: 'foot' }, h('span', { class: 'foot-btns' }, sendBtn, explodeBtn, stopByN(1).flagship ? beginBtn : null), passEl),
+    h('div', { class: 'foot' }, h('span', { class: 'foot-btns' }, sendBtn, explodeBtn, stopByN(1).flagship ? beginBtn : null, h('a', { class: 'btn hypo-btn', href: '#/hypo' }, MODE.mapEntry)), passEl),
     h('div', { class: 'simlabel' }, h('span', {}, h('b', {}, 'Scripted'), 'The path, the prompt, and the five tokens.'), h('span', {}, h('b', {}, 'Real'), 'One full pass through the model per token, each token joining the context.'), h('span', {}, h('b', {}, 'Simplified'), 'No tool calls. Real systems reuse work from earlier passes.'))));
   ui.append(consoleEl);
   const card = h('div', { class: 'stopcard plate', hidden: true }); ui.append(card);
@@ -244,7 +249,7 @@ export function createMap(ctx) {
   const tagEls = {};
   STOPS.forEach((s) => {
     const st = stations[s.n];
-    const b = h('button', { class: `stoptag ${st.side} ${s.layer === 1 ? 'sign' : ''} ${s.flagship ? 'open' : ''}`, type: 'button', 'data-layer': s.layer, 'aria-label': `Stop ${s.n}, ${s.title}. ${s.flagship ? 'Open.' : 'Preview.'}`, onclick: () => ctx.go(`#/map/${s.n}`) }, h('span', { class: 'n' }, String(s.n).padStart(2, '0')), h('span', { class: 'ttl' }, s.short || s.title));
+    const b = h('button', { class: `stoptag ${st.side} ${s.layer === 1 ? 'sign' : ''} ${s.flagship ? 'open' : ''}`, type: 'button', 'data-layer': s.layer, 'aria-label': `Stop ${s.n}, ${s.title}. ${s.flagship ? 'Open.' : 'Preview.'}`, onclick: () => { if (dec.on) ctx.pickStop && ctx.pickStop(s.n); else ctx.go(`#/map/${s.n}`); } }, h('span', { class: 'n' }, String(s.n).padStart(2, '0')), h('span', { class: 'ttl' }, s.short || s.title));
     if (s.flagship && ctx.visited && ctx.visited().includes(s.n)) b.classList.add('seen');
     ctx.tags.add(h('div', {}, b), () => _a.copy(st.anchor).add(st.off)); tagEls[s.n] = b;
   });
@@ -327,8 +332,8 @@ export function createMap(ctx) {
     return best;
   }
   const onDown = (e) => { down = { x: e.clientX, y: e.clientY }; };
-  const onUp = (e) => { if (!down) return; const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y); down = null; if (moved > 6) return; const st = pick(e); if (st) ctx.go(`#/map/${st.n}`); };
-  const onMove = (e) => { if (e.pointerType !== 'mouse' || e.buttons) return; ctx.canvas.style.cursor = pick(e) ? 'pointer' : ''; };
+  const onUp = (e) => { if (!down) return; const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y); down = null; if (moved > 6) return; const st = pick(e); if (dec.on) { if (st && ctx.pickStop) ctx.pickStop(st.n); return; } if (st) ctx.go(`#/map/${st.n}`); };
+  const onMove = (e) => { if (e.pointerType !== 'mouse' || e.buttons) return; const st = pick(e); ctx.canvas.style.cursor = st && (!dec.on || !ctx.canPick || ctx.canPick(st.n)) ? 'pointer' : ''; };
   ctx.canvas.addEventListener('pointerdown', onDown); ctx.canvas.addEventListener('pointerup', onUp); ctx.canvas.addEventListener('pointermove', onMove);
 
   // ----- exploded view -----
@@ -408,10 +413,173 @@ export function createMap(ctx) {
     sendBtn.disabled = false; explodeBtn.disabled = false; sendBtn.textContent = 'Send it again'; running = false;
   }
 
+  // ----- Hypotheticals study state: marks, shadow, lit stops, and the thread (driven by hypo.js) -----
+  const rim = scene.children.find((o) => o.isDirectionalLight && o !== key);
+  const L0 = { key: key.intensity, hemi: hemi.intensity, rim: rim ? rim.intensity : 0 };
+  // Ember lights the learner's marks. The written answer lights in paper white. The live model's answer lights teal.
+  const _tc = new THREE.Color(), TONES = { mark: new THREE.Color(0xffb25a), route: new THREE.Color(0xfff0d2), live: new THREE.Color(0x63d0bd) }, TEAL = new THREE.Color(PAL.teal);
+  const glows = [];
+  { const skip = new Set([kbGlow, ...floorGlow]), trailG = new Set(Object.values(tr).map((t) => t.group));
+    root.traverse((o) => {
+      if (skip.has(o)) return;
+      let p = o, n = null, lamp = false;
+      while (p) { if (trailG.has(p)) return; if (n == null && p.userData && p.userData.stop) { n = p.userData.stop; lamp = !!p.userData.lamp; } p = p.parent; }
+      const m = o.material; if (!m || Array.isArray(m)) return;
+      if (o.isSprite) glows.push({ o, m, n, lamp, sprite: true, op0: lamp ? 0.9 : m.opacity, c0: m.color.clone() });
+      else if (m.isMeshBasicMaterial && m.toneMapped === false) glows.push({ o, m, n, lamp, c0: m.color.clone() });
+    }); }
+  const think = halo(PAL.teal, 3.4); think.position.copy(TOP); think.material.opacity = 0; root.add(think);
+  const pool = Array.from({ length: 6 }, () => { const l = new THREE.PointLight(0xffc27a, 0, 4.6, 1.6); l.castShadow = false; root.add(l); return { l, n: null }; });
+  const nodeOf = (n) => { const st = stations[n], p = st.anchor.clone().add(st.off); if (stopByN(n).layer === 1) { p.y += 0.5; p.z += 0.35; } else p.y -= 0.3; return p; };
+  function paint(n) {
+    const st = stations[n], v = st.lit, hot = st.hot || 0, tone = TONES[dec.tone];
+    st.mats.forEach((m) => { m.emissive.copy(tone); m.emissiveIntensity = v * (dec.tone === 'route' ? 0.42 : 0.6) * (1 + hot * 0.75); });
+    let slot = pool.find((p) => p.n === n);
+    if (!slot && v > 0) { slot = pool.find((p) => p.n == null || stations[p.n].lit === 0); if (slot) slot.n = n; }
+    if (slot) { slot.l.color.copy(tone); slot.l.intensity = v * (8 + hot * 16); slot.l.position.copy(nodeOf(n)).add(V(0, 1.1, 0.5)); if (v === 0) slot.n = null; }
+    glows.forEach((g) => { if (g.n === n) shadeGlow(g); });
+  }
+  function shadeGlow(g) {
+    const lit = g.n != null ? stations[g.n].lit : 0, k = dec.k;
+    const tint = dec.live && lit > 0 && dec.k > 0 ? _tc.copy(g.c0).lerp(TEAL, Math.min(1, lit)) : g.c0; // on a live answer every lit stop reads teal
+    if (g.sprite) { g.m.opacity = g.op0 * (1 - k * (1 - lit)); g.m.color.copy(tint); if (g.lamp) g.o.scale.setScalar((1.5 + lit * k * 1.1) * (1 + (g.n && stations[g.n].hot ? 0.5 : 0))); }
+    else { const f = 1 - k * (1 - lit) * 0.88; g.m.color.copy(tint).multiplyScalar(f); }
+  }
+  function shade(k) {
+    dec.k = k;
+    key.intensity = L0.key + (0.5 - L0.key) * k; hemi.intensity = L0.hemi + (0.19 - L0.hemi) * k; if (rim) rim.intensity = L0.rim + (0.2 - L0.rim) * k;
+    glows.forEach(shadeGlow);
+  }
+  const shadeTo = (to, dur = 0.6) => { const from = dec.k; return tween({ dur, update: (k) => shade(from + (to - from) * k) }); };
+  function litTo(n, to, dur = 0.45) { const st = stations[n], from = st.lit; return tween({ dur, e: ease.out, update: (k) => { st.lit = from + (to - from) * k; paint(n); } }); }
+  function hot(n, on) { if (!stations[n]) return; stations[n].hot = on ? 1 : 0; paint(n); }
+  function dropThread(dur = 0.3) { const old = dec.thread; dec.thread = null; if (!old) return; old.fade(dur).then(() => { root.remove(old.group); old.mesh.geometry.dispose(); old.mat.dispose(); }); }
+  function buildThread(ns, color) {
+    const nodes = ns.map(nodeOf), pts = [nodes[0].clone()], marks = [0]; let len = 0;
+    if (nodes.length === 1) pts.push(nodes[0].clone().add(V(0, 0.01, 0)));
+    for (let i = 1; i < nodes.length; i++) {
+      const a = nodes[i - 1], b = nodes[i], dist = a.distanceTo(b), lift = Math.max(a.y, b.y) + 0.55 + dist * 0.075;
+      const c = new THREE.QuadraticBezierCurve3(a, V((a.x + b.x) / 2, 2 * lift - (a.y + b.y) / 2, (a.z + b.z) / 2), b);
+      c.getSpacedPoints(16).slice(1).forEach((q) => { len += q.distanceTo(pts[pts.length - 1]); pts.push(q); });
+      marks.push(len);
+    }
+    const t = new Trail(pts, { color, radius: 0.058, segs: Math.min(1000, Math.max(200, Math.round(len * 16))), head: 1.8, tension: 0.5 });
+    t.marks = marks.map((m) => m / Math.max(len, 1e-6)); root.add(t.group); return t;
+  }
+  let fit = { padX: 0, padY: 0, W: 1, H: 1, freeW: 1, freeH: 1 }, routeNs = [], studyInsets = null;
+  function routeView(ns) {
+    const pts = ns.map(nodeOf), c = new THREE.Box3().setFromPoints(pts).getCenter(new THREE.Vector3());
+    let r = 0; pts.forEach((p) => { r = Math.max(r, p.distanceTo(c)); }); r += 1.4;
+    const tan = Math.tan((camera.fov * D) / 2);
+    const fw = Math.max(120, fit.freeW - fit.padX) / fit.H, fh = Math.max(120, fit.freeH - fit.padY) / fit.H;
+    const d = THREE.MathUtils.clamp(r / (tan * Math.min(fw, fh)), 11, 80);
+    const az = 0.2, el = 0.62;
+    return { pos: V(c.x + d * Math.sin(az) * Math.cos(el), c.y + d * Math.sin(el), c.z + d * Math.cos(az) * Math.cos(el)), target: c };
+  }
+  async function enterStudy() {
+    if (dec.on) return; dec.on = true;
+    if (sel) { sel = null; card.hidden = true; card.replaceChildren(); consoleEl.hidden = false; Object.values(tagEls).forEach((el) => el.classList.remove('sel')); ui.classList.remove('has-sel'); }
+    if (exploded) await setExploded(false);
+    Object.values(tr).forEach((t) => t.hide());
+    ui.classList.add('study'); ctx.tags.layer.classList.add('study');
+    flatLabs.forEach((t) => { t.el.style.display = 'none'; });
+  }
+  async function exitStudy({ fly = true } = {}) {
+    if (!dec.on) return; dec.on = false; dec.seq++; routeNs = [];
+    stopLive(); dropThread(0.3); Object.values(stations).forEach((st) => { st.hot = 0; if (st.lit) litTo(st.n, 0, 0.35); });
+    ui.classList.remove('study'); ctx.tags.layer.classList.remove('study', 'marking'); setTagMode([]);
+    flatLabs.forEach((t) => { t.el.style.display = ''; });
+    shadeTo(0, 0.6);
+    if (fly) { flying = true; await flyTo(camera, controls, home.pos, home.target, 1.1); flying = false; userMoved = false; }
+  }
+  function setTagMode(ns) { const s = new Set(ns); Object.entries(tagEls).forEach(([k, el]) => { el.classList.toggle('gone', s.has(Number(k))); el.tabIndex = dec.on ? -1 : 0; }); }
+  // Lights the answer in study order. With `instant` (a restored answer) everything lands at once.
+  async function showRoute(ns, { live = false, onStep, instant = false } = {}) {
+    const my = ++dec.seq; routeNs = ns.slice();
+    Object.values(tr).forEach((t) => t.hide());
+    dropThread(instant ? 0 : 0.3);
+    const keep = new Set(ns);
+    Object.values(stations).forEach((st) => { st.hot = 0; if (st.lit && (!keep.has(st.n) || dec.live !== live || dec.tone === 'mark' || instant)) litTo(st.n, 0, instant ? 0 : 0.3); });
+    dec.lit = new Set(ns); setTagMode(ns);
+    if (!ns.length) { shadeTo(0, 0.6); flying = true; await flyTo(camera, controls, home.pos, home.target, 1.0); if (my === dec.seq) flying = false; return true; }
+    const v = routeView(ns);
+    if (instant) {
+      shadeTo(1, 0); camera.position.copy(v.pos); controls.target.copy(v.target); controls.update(); flying = false;
+      dec.live = live; dec.tone = live ? 'live' : 'route'; userMoved = false;
+      const t = buildThread(ns, live ? PAL.teal : PAL.paper); dec.thread = t; t.group.visible = true; t.set(1); t.head.visible = false;
+      ns.forEach((n, i) => { litTo(n, 1, 0); onStep && onStep(i); });
+      return true;
+    }
+    shadeTo(1, 0.6);
+    flying = true; flyTo(camera, controls, v.pos, v.target, 1.25).then(() => { if (my === dec.seq) flying = false; });
+    await Promise.all(ns.filter((n) => stations[n].lit > 0).map((n) => litTo(n, 0, 0.25)));
+    if (my !== dec.seq || !alive) return false;
+    dec.live = live; dec.tone = live ? 'live' : 'route'; userMoved = false;
+    const t = buildThread(ns, live ? PAL.teal : PAL.paper); dec.thread = t;
+    t.group.visible = true; t.mat.opacity = 1; t.head.visible = true; t.set(0);
+    await wait(0.25); if (my !== dec.seq || !alive) return false;
+    litTo(ns[0], 1); onStep && onStep(0);
+    for (let i = 1; i < ns.length; i++) {
+      const a = t.marks[i - 1], b = t.marks[i];
+      await tween({ dur: 0.5 + (b - a) * 1.6, e: ease.io, update: (k) => t.set(a + (b - a) * k) });
+      if (my !== dec.seq || !alive) return false;
+      litTo(ns[i], 1); onStep && onStep(i);
+      await wait(0.1); if (my !== dec.seq || !alive) return false;
+    }
+    t.set(1); t.head.visible = false;
+    return true;
+  }
+  // The request leaves the device: an ember bead runs from the keyboard through the gate and up the tower.
+  // The halo at the top pulses until `pending` settles. A good reply returns as a teal arc. Resolves to the reply.
+  async function sendLive(pending) {
+    const my = ++dec.seq; routeNs = [];
+    dropThread(0.25); Object.values(stations).forEach((st) => { st.hot = 0; if (st.lit) litTo(st.n, 0, 0.3); });
+    dec.lit = new Set(); setTagMode([]); dec.live = true; dec.tone = 'live';
+    if (motion.reduced) { shade(0.7); return pending; }
+    let settled = false, result; pending.then((r) => { settled = true; result = r; });
+    shadeTo(0.7, 0.6);
+    flying = true; flyTo(camera, controls, home.pos, home.target, 0.9).then(() => { if (my === dec.seq) flying = false; });
+    kbGlow.material.opacity = 0.9;
+    tween({ dur: 0.5, update: (k) => { gateBar.position.y = 0.72 + k * 1.05; } });
+    await tr.enter.run(1.7); if (my !== dec.seq || !alive) return pending;
+    kbGlow.material.opacity = 0;
+    let next = 0; tr.climb.group.visible = true; tr.climb.mat.opacity = 1; tr.climb.head.visible = true;
+    await tween({ dur: 1.6, e: ease.io, update: (k) => { tr.climb.set(k); const y = tr.climb.head.position.y; while (next < 4 && y > PLATES[next] + 0.4 && k > 0.3) { flash(next); next++; } } });
+    if (my !== dec.seq || !alive) return pending;
+    tr.enter.fade(0.5); tr.climb.fade(0.4);
+    do {
+      const ok = await tween({ dur: 1.1, e: ease.lin, update: (k) => { think.material.opacity = Math.sin(k * Math.PI * 2 - Math.PI / 2) * 0.4 + 0.5; } });
+      if (!ok || my !== dec.seq || !alive) { think.material.opacity = 0; return pending; }
+    } while (!settled);
+    think.material.opacity = 0;
+    if (result && result.ok) { await tr.arc.run(0.9, ease.io); if (my !== dec.seq || !alive) return result; tr.arc.fade(0.6); }
+    tween({ dur: 0.5, update: (k) => { gateBar.position.y = 1.77 - k * 1.05; } });
+    return result;
+  }
+  function stopLive() { Object.values(tr).forEach((t) => t.hide()); kbGlow.material.opacity = 0; think.material.opacity = 0; gateBar.position.y = 0.72; }
+  async function lightOne(n, live = true) { dec.live = live; dec.tone = live ? 'live' : 'route'; dec.lit.add(n); setTagMode([...dec.lit]); if (dec.k < 1) shadeTo(1, 0.4); await litTo(n, 1, 0.4); }
+  const _p = new THREE.Vector3();
+  function project(n) { _p.copy(nodeOf(n)).project(camera); return { x: (_p.x * 0.5 + 0.5) * fit.W, y: (-_p.y * 0.5 + 0.5) * fit.H, ok: _p.z < 1 && _p.z > -1 }; }
+  // A mark is the learner's own, so it glows ember on the neutral map.
+  function mark(n, on) { if (!stations[n] || routeNs.length) return; dec.live = false; dec.tone = 'mark'; litTo(n, on ? 0.5 : 0, 0.3); }
+  function clearLit() { dec.seq++; routeNs = []; dropThread(0); Object.values(stations).forEach((st) => { st.hot = 0; if (st.lit) litTo(st.n, 0, 0); }); dec.lit = new Set(); setTagMode([]); }
+  const study = {
+    enter: enterStudy, exit: exitStudy, showRoute, sendLive, stopLive, lightOne, hot, project, mark, clearLit,
+    setTags: (ns) => setTagMode(ns), setFit: (f) => { fit = { ...fit, ...f }; }, setInsets: (fn) => { studyInsets = fn; },
+    get on() { return dec.on; },
+  };
+
   // ----- view interface -----
   const sph = new THREE.Spherical();
-  function frame({ W, H, freeW, freeH }) {
+  function frame({ W, H, freeW, freeH, snap }) {
     if ((W / Math.max(1, H) < 0.95) !== TALL && W > 50) { ctx.rebuild && ctx.rebuild(); return; } // a rotated tablet gets the other layout
+    fit.W = W; fit.H = H; fit.freeW = freeW; fit.freeH = freeH;
+    if (dec.on && routeNs.length) { // the study state keeps the lit answer framed
+      const v = routeView(routeNs);
+      if (snap || motion.reduced) { if (!flying || snap) { camera.position.copy(v.pos); controls.target.copy(v.target); controls.update(); } }
+      else { const my = dec.seq; flying = true; flyTo(camera, controls, v.pos, v.target, 0.7).then(() => { if (my === dec.seq) flying = false; }); }
+      return;
+    }
     const tan = Math.tan((camera.fov * D) / 2);
     const sizeX = TALL ? 26 : 34, sizeY = TALL ? 30 : 22.5;
     const d = Math.max(sizeY / (2 * tan * (freeH / H)), sizeX / (2 * tan * (freeW / H)));
@@ -428,8 +596,8 @@ export function createMap(ctx) {
   function update(dt, t) {
     loopBead.position.set(0.72 * Math.cos(t * 1.3), 0.55, 0.72 * Math.sin(t * 1.3));
     if (!motion.reduced) {
-      for (const st of Object.values(stations)) if (st.lamp) st.lamp.userData.halo.material.opacity = 0.75 + Math.sin(t * 2 + st.n) * 0.25;
-      if (!userMoved && !sel && !flying && !running) { // idle sway until the learner takes hold
+      if (!dec.on && dec.k === 0) for (const st of Object.values(stations)) if (st.lamp) st.lamp.userData.halo.material.opacity = 0.75 + Math.sin(t * 2 + st.n) * 0.25;
+      if (!userMoved && !sel && !flying && !running && !dec.on) { // idle sway until the learner takes hold
         sph.setFromVector3(camera.position.clone().sub(controls.target)); sph.theta += Math.cos(t * 0.25) * 0.0006; camera.position.setFromSpherical(sph).add(controls.target);
       }
     }
@@ -441,10 +609,10 @@ export function createMap(ctx) {
     <h3>Send a prompt</h3><p>Scripted sequence. The prompt "How much notice ends the supply contract?" produces the answer "Ninety days in writing." in five tokens. Each token takes one full pass through the model, and each new token joins the context before the next pass.</p>`;
   }
   return {
-    scene, camera, controls, update, frame, textAlt, select,
+    scene, camera, controls, update, frame, textAlt, select, study,
     // Below about 1700 wide the console would sit on the ring and its tags, so the model moves left of it.
-    insets: () => { if (!ctx.isNarrow()) return { l: 0, r: Math.max(0, Math.min(300, 1700 - window.innerWidth)), t: 52, b: 0 }; const hd = ui.querySelector('.maphead').getBoundingClientRect(), box = (sel ? card : consoleEl).getBoundingClientRect(); return { l: 0, r: 0, t: hd.bottom - 40, b: box.height + 16 }; },
-    escape: () => { if (sel) ctx.go('#/'); else if (exploded) setExploded(false); },
+    insets: () => { if (dec.on && studyInsets) return studyInsets(); if (!ctx.isNarrow()) return { l: 0, r: Math.max(0, Math.min(300, 1700 - window.innerWidth)), t: 52, b: 0 }; const hd = ui.querySelector('.maphead').getBoundingClientRect(), box = (sel ? card : consoleEl).getBoundingClientRect(); return { l: 0, r: 0, t: hd.bottom - 40, b: box.height + 16 }; },
+    escape: () => { if (dec.on) return; if (sel) ctx.go('#/'); else if (exploded) setExploded(false); },
     setExploded,
     dispose() { alive = false; ctx.canvas.removeEventListener('pointerdown', onDown); ctx.canvas.removeEventListener('pointerup', onUp); ctx.canvas.removeEventListener('pointermove', onMove); ctx.canvas.style.cursor = ''; ctx.tags.layer.classList.remove('dimmed'); },
   };

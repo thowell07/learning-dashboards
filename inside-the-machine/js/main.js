@@ -2,6 +2,8 @@
 import { THREE, Tags, tickTweens, clearTweens, motion, keyOrbit, disposeScene, h, esc, lerp } from './kit.js';
 import { STOPS, LAYERS, BRIEFS, FLAGSHIPS, stopByN } from './content.js';
 import { createMap } from './map.js';
+import { createHypo } from './hypo.js';
+import { MODE } from './hypo-data.js';
 import { createStop4 } from './stop4.js';
 import { createStop10 } from './stop10.js';
 import { createStop11 } from './stop11.js';
@@ -39,6 +41,7 @@ loaded.forEach((r, i) => {
 });
 FLAGSHIPS.length = 0; FLAGSHIPS.push(...STOPS.filter((s) => s.flagship).map((s) => s.n));
 let view = null, viewKey = null, W = 1, H = 1;
+let hypo = null; // the Hypotheticals study state, alive while the map is mounted
 const off = { x: 0, y: 0, tx: 0, ty: 0 };
 
 const isNarrow = () => window.innerWidth < 1000;
@@ -79,18 +82,19 @@ function applyInsets(snap) {
   off.tx = (f.l - f.r) / 2; off.ty = (f.t - f.b) / 2;
   if (snap || motion.reduced) { off.x = off.tx; off.y = off.ty; }
 }
-function frameView() {
+function frameView(snap = false) {
   if (!view) return;
   const f = freeArea();
   document.body.classList.toggle('tight', !isNarrow() && W - f.l - f.r < 520); // a small model drops its label subtitles
-  view.frame && view.frame({ W, H, freeW: Math.max(120, W - f.l - f.r), freeH: Math.max(120, H - f.t - f.b) });
+  view.frame && view.frame({ W, H, freeW: Math.max(120, W - f.l - f.r), freeH: Math.max(120, H - f.t - f.b), snap });
 }
 function resize() {
   const r = stageEl.getBoundingClientRect();
   W = Math.max(1, Math.round(r.width)); H = Math.max(1, Math.round(r.height));
   renderer.setSize(W, H, false);
   if (view) { view.camera.aspect = W / H; view.camera.updateProjectionMatrix(); }
-  applyInsets(true); frameView();
+  applyInsets(true); frameView(true);
+  if (hypo) hypo.resized();
 }
 new ResizeObserver(resize).observe(stageEl);
 window.addEventListener('resize', resize);
@@ -107,6 +111,7 @@ function loop(now) {
     view.update && view.update(dt, now / 1000);
     renderer.render(view.scene, view.camera);
     tags.update(view.camera, W, H);
+    if (hypo) hypo.tick(W, H);
   }
   requestAnimationFrame(loop);
 }
@@ -116,6 +121,7 @@ function parse() {
   const m = location.hash.replace(/^#\/?/, '').split('/');
   if (m[0] === 'stop' && FLAGSHIPS.includes(Number(m[1]))) return { key: Number(m[1]) };
   if (m[0] === 'map' && stopByN(m[1])) return { key: 'map', sel: Number(m[1]) };
+  if (m[0] === 'hypo') return { key: 'map', hypo: m[1] || '' };
   return { key: 'map' };
 }
 const ctx = {
@@ -123,11 +129,13 @@ const ctx = {
   go: (hash) => { location.hash = hash; },
   refit: () => { applyInsets(false); },
   reframe: () => { applyInsets(true); frameView(); },
+  reflow: () => { applyInsets(false); frameView(); },
   openBrief: (open = true) => setBrief(open),
   announce: (msg) => { live.textContent = ''; setTimeout(() => { live.textContent = msg; }, 30); },
+  retop: () => renderTop(viewKey),
   rebuild: () => { // remount the current view in place, for a layout that is chosen once at creation
     if (rebuilding || switching || !view) return; rebuilding = true;
-    requestAnimationFrame(() => { const k = viewKey, r = parse(); unmount(); view = factories[k](ctx); renderTop(k); renderBrief(k); resize(); if (view.select && r.sel) view.select(r.sel); rebuilding = false; });
+    requestAnimationFrame(() => { const k = viewKey, r = parse(); unmount(); view = factories[k](ctx); mountHypo(k, r); renderTop(k); renderBrief(k); resize(); if (view.select && r.sel) view.select(r.sel); rebuilding = false; });
   },
 };
 let rebuilding = false;
@@ -136,7 +144,7 @@ const live = h('div', { class: 'sr', 'aria-live': 'polite', role: 'status' }); d
 let switching = false, introDone = false;
 async function route() {
   const r = parse();
-  if (r.key === viewKey) { if (view && view.select) view.select(r.sel ?? null); return; }
+  if (r.key === viewKey) { if (hypo) hypo.set(r.hypo, { sel: r.sel }); if (view && view.select) view.select(r.sel ?? null); return; }
   if (switching) return; switching = true;
   if (view) {
     titleCard(r.key); veil.classList.add('on');
@@ -144,9 +152,10 @@ async function route() {
   }
   unmount();
   viewKey = r.key;
-  ctx.intro = !introDone && r.key === 'map' && !r.sel; introDone = true;
+  ctx.intro = !introDone && r.key === 'map' && !r.sel && r.hypo === undefined; introDone = true;
   document.body.className = r.key === 'map' ? 'view-map' : 'view-stop';
   view = factories[r.key](ctx);
+  mountHypo(r.key, r);
   renderTop(r.key); renderBrief(r.key);
   markVisited(r.key);
   resize();
@@ -162,8 +171,15 @@ function titleCard(key) {
   const s = stopByN(key), layer = LAYERS.find((l) => l.id === s.layer);
   veil.append(h('div', { class: 'titlecard' }, h('span', { class: 'tc-n' }, String(s.n).padStart(2, '0')), h('span', { class: 'tc-cap' }, `Layer ${layer.id} · ${layer.place}`), h('span', { class: 'tc-title' }, s.title)));
 }
+function mountHypo(key, r) {
+  if (key !== 'map' || !view.study) return;
+  ctx.hypoReturn = null;
+  hypo = createHypo(ctx, view);
+  if (r.hypo !== undefined) hypo.set(r.hypo, { sel: r.sel });
+}
 function unmount() {
   if (!view) return;
+  if (hypo) { hypo.dispose(); hypo = null; }
   endGuide(true);
   clearTweens();
   view.dispose && view.dispose();
@@ -187,6 +203,7 @@ function renderRail(key) {
 function renderTop(key) {
   topnav.replaceChildren(); renderRail(key);
   const ta = h('button', { class: 'btn ghost sm', type: 'button', onclick: openTextAlt }, 'Text version');
+  if (key === 'map' && hypo && hypo.on) { crumb.textContent = MODE.name; document.title = `${MODE.name} · Inside the Machine`; topnav.append(h('a', { class: 'btn ghost sm', href: '#/' }, isNarrow() ? 'Map' : 'Back to the map'), ta); return; }
   if (key === 'map') { crumb.textContent = 'The map · 14 stops in 4 layers'; document.title = 'Inside the Machine'; topnav.append(ta); return; }
   const s = stopByN(key), layer = LAYERS.find((l) => l.id === s.layer);
   crumb.textContent = `Stop ${String(s.n).padStart(2, '0')} · Layer ${layer.id} · ${layer.name}`;
@@ -194,6 +211,7 @@ function renderTop(key) {
   const i = FLAGSHIPS.indexOf(key), prev = FLAGSHIPS[i - 1], next = FLAGSHIPS[i + 1];
   topnav.append(...[
     view && view.beats && view.beats.length ? h('button', { class: 'btn sm guide-btn', type: 'button', 'aria-pressed': 'false', onclick: () => (guide ? endGuide() : startGuide()) }, 'Guide me') : null,
+    ctx.hypoReturn ? h('a', { class: 'btn ghost sm', href: ctx.hypoReturn }, 'Back to the hypothetical') : null,
     h('a', { class: 'btn ghost sm', href: '#/' }, 'Map'),
     prev ? h('a', { class: 'btn ghost sm', href: `#/stop/${prev}`, 'aria-label': `Previous open stop: ${stopByN(prev).title}` }, '←', h('span', { class: 'sr' }, 'Previous')) : null,
     next ? h('a', { class: 'btn ghost sm', href: `#/stop/${next}`, 'aria-label': `Next open stop: ${stopByN(next).title}` }, h('span', {}, isNarrow() ? '' : `Stop ${next}`), '→') : null,
@@ -247,8 +265,9 @@ function renderBrief(key) {
 // ---------- text version ----------
 function openTextAlt() {
   const body = $('#textalt-body');
-  body.innerHTML = view && view.textAlt ? view.textAlt() : '<p>No text version for this view.</p>';
-  $('#textalt-title').textContent = viewKey === 'map' ? 'Text version of the map' : `Text version of stop ${viewKey}`;
+  const inHypo = hypo && hypo.on;
+  body.innerHTML = inHypo ? hypo.textAlt() : view && view.textAlt ? view.textAlt() : '<p>No text version for this view.</p>';
+  $('#textalt-title').textContent = inHypo ? `Text version of ${MODE.name}` : viewKey === 'map' ? 'Text version of the map' : `Text version of stop ${viewKey}`;
   dlg.showModal();
 }
 $('#textalt-close').addEventListener('click', () => dlg.close());
@@ -313,10 +332,11 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape' && !dlg.open) {
     if (briefEl.classList.contains('open')) { setBrief(false); return; }
+    if (hypo && hypo.on) { hypo.escape(e); return; }
     if (view && view.escape) view.escape();
   }
 });
 
-window.__itm = { get view() { return view; }, get key() { return viewKey; }, get guide() { return guide; }, startGuide, beat };
+window.__itm = { get view() { return view; }, get key() { return viewKey; }, get guide() { return guide; }, get hypo() { return hypo; }, startGuide, beat };
 route();
 requestAnimationFrame(loop);
